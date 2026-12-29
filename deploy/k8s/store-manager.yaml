@@ -1,0 +1,43 @@
+# FHR store manager: keeps a shared KV store inside its size, age and tenant rules, because
+# vLLM's file and object tiers never delete. One Deployment per store, one replica. It mounts
+# the store and nothing else: no keys, no access to engines.
+#
+# It runs continuously rather than from a schedule. With scan_shards it examines one part of
+# the store per run and takes the parts in turn, and when it finds itself behind the engines'
+# writes it goes straight on to the next part; both need a process that stays up. A manager
+# that examines one part in 16 only every few minutes lets the store grow far past its budget.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: fhr3-store-config, namespace: REPLACE-WITH-NAMESPACE }
+data:
+  store.json: |
+    REPLACE-WITH-CONTENTS-OF-deploy/examples/store.json
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: fhr3-store-manager, namespace: REPLACE-WITH-NAMESPACE }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }            # never two managers on one store
+  selector: { matchLabels: { app: fhr3-store-manager } }
+  template:
+    metadata: { labels: { app: fhr3-store-manager } }
+    spec:
+      # The manager must run as the user the engines write the store as, or it cannot delete: the
+      # stock vLLM and SGLang images write as root (0), with directories no one else may change.
+      # Run as a user of its own (10001, as the image is built), it gets "Permission denied" for
+      # every file and deletes nothing.
+      securityContext: { runAsUser: REPLACE-WITH-THE-UID-THE-ENGINES-RUN-AS, runAsGroup: REPLACE-WITH-THEIR-GID }
+      containers:
+        - name: store-manager
+          image: REPLACE-WITH-ECR-REPO/fhr3:REPLACE-WITH-TAG
+          # One JSON line per run on standard output: watch "behind" and "part_fill".
+          args: ["store-manager", "--config", "/etc/fhr3/store.json", "--interval", "30"]
+          resources: { requests: { cpu: 500m, memory: 512Mi }, limits: { memory: 2Gi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true }
+          volumeMounts:
+            - { name: config, mountPath: /etc/fhr3/store.json, subPath: store.json }
+            - { name: kv, mountPath: /mnt/fhr3-kv }
+      volumes:
+        - { name: config, configMap: { name: fhr3-store-config } }
+        - { name: kv, persistentVolumeClaim: { claimName: REPLACE-WITH-SHARED-KV-PVC } }

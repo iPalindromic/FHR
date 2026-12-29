@@ -1,0 +1,35 @@
+{
+  "host": "0.0.0.0",
+  "port": 8443,
+  "refresh_s": 30,
+  "snapshot_path": "/var/lib/fhr3/snapshot.json",
+  "tls_cert": "/etc/fhr3/tls/tls.crt",
+  "tls_key": "/etc/fhr3/tls/tls.key",
+  "tls_ca": "/etc/fhr3/tls/ca.crt",
+  "readers": {
+    "platform-team": ["*"],
+    "team-hr": ["t-04"]
+  },
+  "agents": ["fhr3-collector", "fhr3-adapter"],
+  "analyzer": {
+    "half_life_s": 86400,
+    "k_sessions": 20,
+    "min_first_turns": 100,
+    "one_off_below": 0.10,
+    "min_returns": 20,
+    "max_expires_s": 3600,
+    "profile_ttl_s": 600
+  },
+  "apps": {
+    "llama-3.1-70b-prod": {
+      "hr-assistant": {"tenant": "t-04", "root": "REPLACE-WITH-PREFIX-ID-HEX-FROM-THE-REPORT"}
+    }
+  },
+  "deployments": [
+    {
+      "name": "llama-3.1-70b-prod", "engine": "vllm", "model_id": "meta-llama/Llama-3.1-70B-Instruct",
+      "block_size": 64, "hash_algo": "sha256_cbor", "bytes_per_token": 327680,
+      "gpu_cache_tokens": 400000, "host_bytes": 64424509440, "replicas": 4, "routing": "roundrobin"
+    }
+  ]
+}

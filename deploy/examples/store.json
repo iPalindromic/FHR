@@ -1,0 +1,15 @@
+{
+  "backend": "fs",
+  "root": "/mnt/fhr3-kv/llama-3.1-70b-prod",
+  "max_bytes": 2199023255552,
+  "low_watermark": 0.9,
+  "ttl_s": 14400,
+  "keep_configs": [],
+  "config_grace_s": 86400,
+  "purge_prefixes": [],
+  "atime_reliable": false,
+  "min_age_s": 300,
+  "scan_shards": 16,
+  "max_ops_per_s": 300,
+  "workers": 32
+}

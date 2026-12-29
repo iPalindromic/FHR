@@ -1,0 +1,21 @@
+{
+  "name": "llama-3.1-70b-prod",
+  "engine": "vllm",
+  "model_id": "meta-llama/Llama-3.1-70B-Instruct",
+  "model_revision": "REPLACE-WITH-REVISION",
+  "tokenizer_revision": "REPLACE-WITH-REVISION",
+  "block_size": 64,
+  "hash_algo": "sha256_cbor",
+  "hash_seed": "vllm-none-hash",
+  "blocks_per_chunk": 1,
+  "bytes_per_token": 327680,
+  "gpu_cache_tokens": 400000,
+  "host_bytes": 64424509440,
+  "storage_bytes": 0,
+  "storage_shared": false,
+  "admission_threshold": 0,
+  "max_tracker_size": 64000,
+  "replicas": 4,
+  "routing": "roundrobin",
+  "data_parallel": 1
+}

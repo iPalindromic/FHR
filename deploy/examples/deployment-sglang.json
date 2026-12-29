@@ -1,0 +1,14 @@
+{
+  "name": "qwen-7b-sglang",
+  "engine": "sglang",
+  "model_id": "Qwen/Qwen2.5-7B-Instruct",
+  "block_size": 64,
+  "hash_algo": "sglang-native",
+  "hash_seed": "",
+  "event_format": "default",
+  "bytes_per_token": 57344,
+  "gpu_cache_tokens": 200000,
+  "host_bytes": 34359738368,
+  "replicas": 2,
+  "routing": "roundrobin"
+}

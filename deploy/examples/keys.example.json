@@ -1,0 +1,9 @@
+{
+  "_comment": "Format of the tenant keys secret (AWS Secrets Manager). Generate each key with `fhr3 keygen`; compute salt-map entries with `echo -n \"$SALT\" | fhr3 salt-digest --keys keys.json`. Raw salts are never stored.",
+  "tenants": {
+    "t-04": {"current": {"version": 1, "key": "REPLACE-WITH-BASE64-KEY"}}
+  },
+  "salt_map_key": "REPLACE-WITH-BASE64-KEY",
+  "salt_map": {"REPLACE-WITH-HEX-DIGEST-OF-THE-TENANT-SALT": "t-04"},
+  "unsalted_tenant": null
+}

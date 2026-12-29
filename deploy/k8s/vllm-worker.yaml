@@ -1,0 +1,168 @@
+# A vLLM worker pod with the FHR collector as a sidecar. Replace every REPLACE-WITH-... value
+# and merge the sidecar, volumes and vLLM arguments into your own worker spec.
+#
+# Take the two --kv-...-config arguments from `fhr3 replay ... ` ("Settings"). The ones below
+# are lever 1 (store everything, LRU). For lever 3, use the image from deploy/Dockerfile.vllm
+# and the settings `fhr3 replay` prints for the return-aware policy.
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata: { name: fhr3-keys, namespace: REPLACE-WITH-NAMESPACE }
+spec:
+  provider: aws
+  parameters:
+    objects: |
+      - objectName: "REPLACE-WITH-SECRETS-MANAGER-SECRET-NAME"
+        objectType: "secretsmanager"
+        objectAlias: "keys.json"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: fhr3-deployment-REPLACE-WITH-DEPLOYMENT-NAME, namespace: REPLACE-WITH-NAMESPACE }
+data:
+  deployment.json: |
+    REPLACE-WITH-CONTENTS-OF-deploy/examples/deployment.json
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: REPLACE-WITH-DEPLOYMENT-NAME, namespace: REPLACE-WITH-NAMESPACE }
+spec:
+  replicas: 4
+  selector: { matchLabels: { app: REPLACE-WITH-DEPLOYMENT-NAME } }
+  template:
+    metadata:
+      labels: { app: REPLACE-WITH-DEPLOYMENT-NAME, fhr3-client: "true" }
+    spec:
+      serviceAccountName: REPLACE-WITH-SERVICE-ACCOUNT-WITH-SECRET-READ
+      containers:
+        - name: vllm
+          image: REPLACE-WITH-VLLM-IMAGE
+          # Without this the pod counts as ready while the model is still loading, and a Service sends
+          # it requests that the adapter can only answer with 502.
+          readinessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 5, failureThreshold: 3 }
+          # vLLM keeps its host-memory tier in a file in /dev/shm (vllm_offload_<id>.mmap, cpu_bytes_to_use long).
+          # With a storage tier behind host memory (secondary_tiers), vLLM 0.34.0 leaves that file there when the
+          # engine stops or fails to start. /dev/shm belongs to the pod, so every restart of this container takes
+          # the tier's size again, and once /dev/shm is full the engine cannot start at all ("Insufficient
+          # space in /dev/shm"). This removes what an earlier engine left, before the new one makes its own file
+          # (it does that after loading the model). Without a storage tier vLLM keeps no named file and nothing
+          # is left, so the hook then finds nothing to remove.
+          lifecycle:
+            postStart:
+              exec: { command: ["sh", "-c", "rm -f /dev/shm/vllm_offload_*.mmap"] }
+          args:
+            - --model=meta-llama/Llama-3.1-70B-Instruct
+            - --tensor-parallel-size=8
+            - --block-size=64
+            - --prefix-caching-hash-algo=sha256_cbor
+            - --enable-prompt-tokens-details           # cached_tokens in usage; off by default
+            # No "*" in the endpoint: vLLM's PUB socket connects to the collector, which binds on
+            # loopback. Nothing in vLLM listens for events, and token IDs stay in the pod.
+            - >-
+              --kv-events-config={"enable_kv_cache_events": true, "publisher": "zmq",
+              "endpoint": "tcp://127.0.0.1:5557", "replay_endpoint": "tcp://127.0.0.1:5657"}
+            - >-
+              --kv-transfer-config={"kv_connector": "OffloadingConnector", "kv_role": "kv_both",
+              "kv_connector_extra_config": {"cpu_bytes_to_use": 64424509440, "eviction_policy": "lru",
+              "offload_prompt_only": false, "self_describing_kv_events": true}}
+          env:
+            # Only read by FHR's policies for host memory (lever 3: ReuseAwarePolicy of FHR 3.1, ReturnAwarePolicy
+            # of FHR 3.0); harmless otherwise. The policy writes its counters, and the KV blocks it declined to
+            # store, to the stats file; the collector beside it reads them.
+            - { name: FHR3_POLICY_PRIORS_PATH, value: /run/fhr3/return_table.json }
+            - { name: FHR3_POLICY_STATS_PATH, value: /run/fhr3/policy_stats.json }
+            # With a storage tier behind host memory (TieringOffloadingSpec), FHR 3.1's policy must not refuse a store:
+            # vLLM brings a KV block back from that tier through host memory by the same call.
+            # - { name: FHR3_POLICY_REFUSE_STORES, value: "0" }
+            - { name: FHR3_POLICY_SIGNAL_SHARE, value: "0.5" }
+            # Only read by FHR's storage tier plug-in (SecondWriteTier): where it writes its counters.
+            - { name: FHR3_TIER_STATS_PATH, value: /run/fhr3/tier_stats.json }
+          volumeMounts:
+            - { name: fhr3-run, mountPath: /run/fhr3 }
+            # vLLM keeps the CPU tier in /dev/shm (one file, cpu_bytes_to_use long, per engine core).
+            # A container's default /dev/shm is 64 MB: without this volume the engine does not start.
+            - { name: dshm, mountPath: /dev/shm }
+          # The CPU tier is memory this container uses: count cpu_bytes_to_use in its memory limit.
+          resources: { limits: { nvidia.com/gpu: 8 } }
+        - name: fhr3-collector
+          image: REPLACE-WITH-ECR-REPO/fhr3:REPLACE-WITH-TAG
+          args: ["collector"]
+          ports: [{ containerPort: 9464, name: fhr-metrics }]
+          env:
+            - { name: FHR3_DEPLOYMENT_FILE, value: /etc/fhr3/deployment.json }
+            - { name: FHR3_ANALYZER_URL, value: "https://fhr3-analyzer.REPLACE-WITH-NAMESPACE.svc:8443" }
+            - { name: FHR3_REPLICA, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: FHR3_EVENTS_PORT, value: "5557" }
+            - { name: FHR3_REPLAY_PORT, value: "5657" }
+            # /metrics in the Prometheus format: this collector's counters and those of FHR's cache
+            # policy in the engine beside it. The port's name is what deploy/k8s/observability.yaml
+            # finds it by.
+            - { name: FHR3_METRICS_PORT, value: "9464" }
+            - { name: FHR3_RANKS, value: "1" }
+            # vLLM publishes 64-bit integer block hashes by default.
+            - { name: FHR3_HASH_FORM, value: "int64" }
+            - { name: FHR3_K_SESSIONS, value: "20" }
+            - { name: FHR3_KEYS_PATH, value: /var/run/secrets/fhr3/keys.json }
+            - { name: FHR3_RETURN_TABLE_PATH, value: /run/fhr3/return_table.json }
+            # Counters FHR's policy for host memory writes (lever 3); forwarded so the report shows them.
+            - { name: FHR3_POLICY_STATS_PATH, value: /run/fhr3/policy_stats.json }
+            # Counters of FHR's storage tier plug-in, shown on this collector's /metrics as fhr_tier_*.
+            - { name: FHR3_TIER_STATS_PATH, value: /run/fhr3/tier_stats.json }
+            # The engine's own token counters, read at each flush. The analyzer checks the report's
+            # "what is left to gain" against them (within 2%); without this the check is against the
+            # collector's own count of KV blocks.
+            - { name: FHR3_ENGINE_METRICS_URL, value: "http://127.0.0.1:8000/metrics" }
+            # For the report's cause "routed elsewhere" (a pod computed what another pod of the fleet had
+            # computed within the hour): the same number of bits on every collector of the deployment, and
+            # a filter_key in the keys secret. 16,777,216 bits (2 MiB) keeps the filter's error at 0.05%
+            # up to a million KV blocks an hour. Off unless set; such tokens then count as new text.
+            # - { name: FHR3_SEEN_FILTER_BITS, value: "16777216" }
+            # Idle time that separates two turns of a session. Events carry no request boundary, so
+            # keep this above the longest pause between stored blocks inside one request.
+            - { name: FHR3_TURN_GAP_S, value: "5" }
+            # One request's blocks are stored over several scheduling steps, which can be a fraction
+            # of a second apart. Events closer together than this are one request.
+            - { name: FHR3_RUN_LINK_S, value: "2" }
+            - { name: FHR3_TLS_CA, value: /etc/fhr3/tls/ca.crt }
+            - { name: FHR3_TLS_CERT, value: /etc/fhr3/tls/tls.crt }
+            - { name: FHR3_TLS_KEY, value: /etc/fhr3/tls/tls.key }
+            # Prompt-shape analysis decodes token IDs inside this container. Off unless set.
+            # - { name: FHR3_SHAPE, value: "1" }
+            # Capture replica only, for a bounded time: hashed request chains for `fhr3 replay`.
+            # - { name: FHR3_CAPTURE_PATH, value: /var/lib/fhr3-capture/trace.jsonl }
+          resources: { requests: { cpu: 500m, memory: 1Gi }, limits: { memory: 2Gi } }
+          securityContext: { runAsNonRoot: true, runAsUser: 10001, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true }
+          volumeMounts:
+            - { name: fhr3-run, mountPath: /run/fhr3 }
+            - { name: fhr3-keys, mountPath: /var/run/secrets/fhr3, readOnly: true }
+            - { name: fhr3-deployment, mountPath: /etc/fhr3/deployment.json, subPath: deployment.json }
+            - { name: fhr3-client-tls, mountPath: /etc/fhr3/tls, readOnly: true }
+      volumes:
+        - { name: fhr3-run, emptyDir: { medium: Memory, sizeLimit: 64Mi } }
+        # cpu_bytes_to_use (60 GiB here) times the data-parallel size, plus 4 GiB for vLLM's own use.
+        - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 64Gi } }
+        # A storage tier for KV blocks on a disk of the node, behind host memory: what `fhr3 room` recommends where host
+        # memory is short for the traffic. The settings `fhr3 room` prints go into --kv-transfer-config above. The tier
+        # needs a directory that is the pod's own, on a fast disk, and empty when the engine starts:
+        #
+        #   - { name: kv, hostPath: { path: /opt/dlami/nvme/fhr3-kv, type: DirectoryOrCreate } }
+        #
+        # with, on the vllm container,
+        #
+        #   env:          [{ name: POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }]
+        #   volumeMounts: [{ name: kv, mountPath: /mnt/fhr3-kv, subPathExpr: $(POD_NAME) }]
+        #
+        # and an init container with the same mount that runs `rm -rf /mnt/fhr3-kv/store && mkdir -p /mnt/fhr3-kv/store`.
+        # Why a hostPath: an emptyDir lands on the node's default volume, not on a faster disk that pods do not get by
+        # themselves, such as an instance-store NVMe (/opt/dlami/nvme on AWS deep learning images); time yours with
+        # `fhr3 tier-speed --root`. A hostPath directory outlives its pod, so a pod that is replaced under a new name
+        # leaves its directory behind: give the pods stable names (a StatefulSet) or clear old directories.
+        # scripts/make_group_live.py --store-host-dir names one directory per pod in the manifest instead; the
+        # subPathExpr form above is untested. vLLM's file tier never deletes: run `fhr3 store-manager` beside it
+        # with the size `fhr3 room` names (deploy/k8s/store-manager.yaml).
+        - name: fhr3-keys
+          csi: { driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: { secretProviderClass: fhr3-keys } }
+        # Without the Secrets Store CSI driver: keep keys.json in a Kubernetes Secret instead, drop the
+        # SecretProviderClass, and use
+        #   - { name: fhr3-keys, secret: { secretName: fhr3-keys } }
+        - { name: fhr3-deployment, configMap: { name: fhr3-deployment-REPLACE-WITH-DEPLOYMENT-NAME } }
+        - { name: fhr3-client-tls, secret: { secretName: fhr3-client-tls } }

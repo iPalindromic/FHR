@@ -1,0 +1,62 @@
+# Build FHR's two images inside the cluster with kaniko and push them to a registry.
+# For when no Docker daemon is at hand. Replace REGISTRY, TAG and VLLM-TAG, then:
+#
+#   tar --exclude=__pycache__ -czf context.tar.gz pyproject.toml README.md src deploy/Dockerfile deploy/Dockerfile.vllm
+#   kubectl create namespace fhr3-build
+#   kubectl -n fhr3-build create configmap build-context --from-file=context.tar.gz
+#   kubectl -n fhr3-build create secret generic registry-login --from-file=config.json   # a Docker config with the registry's login
+#   kubectl apply -f deploy/k8s/build-images.yaml
+#
+# The service image holds the collector, analyzer, store manager and adapter. The vLLM image is
+# the pinned vLLM image with FHR's cache policy installed (lever 3 on vLLM).
+apiVersion: batch/v1
+kind: Job
+metadata: { name: build-fhr3, namespace: fhr3-build }
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector: { node.kubernetes.io/instance-type: REPLACE-WITH-A-CPU-INSTANCE-TYPE }
+      containers:
+        - name: kaniko
+          image: gcr.io/kaniko-project/executor:v1.23.2
+          args:
+            - --context=tar:///context/context.tar.gz
+            - --dockerfile=deploy/Dockerfile
+            - --destination=REGISTRY/fhr3:TAG
+            - --snapshot-mode=redo
+          resources: { requests: { cpu: "2", memory: 4Gi }, limits: { memory: 8Gi } }
+          volumeMounts:
+            - { name: context, mountPath: /context }
+            - { name: login, mountPath: /kaniko/.docker }
+      volumes:
+        - { name: context, configMap: { name: build-context } }
+        - { name: login, secret: { secretName: registry-login } }
+---
+apiVersion: batch/v1
+kind: Job
+metadata: { name: build-fhr3-vllm, namespace: fhr3-build }
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector: { node.kubernetes.io/instance-type: REPLACE-WITH-A-CPU-INSTANCE-TYPE }
+      containers:
+        - name: kaniko
+          image: gcr.io/kaniko-project/executor:v1.23.2
+          args:
+            - --context=tar:///context/context.tar.gz
+            - --dockerfile=deploy/Dockerfile.vllm
+            - --build-arg=VLLM_IMAGE=vllm/vllm-openai:VLLM-TAG
+            - --destination=REGISTRY/fhr3:TAG-vllm-VLLM-TAG
+            - --snapshot-mode=redo
+            - --compressed-caching=false          # the vLLM base image is about 10 GB
+          resources: { requests: { cpu: "4", memory: 16Gi, ephemeral-storage: 60Gi }, limits: { memory: 48Gi, ephemeral-storage: 120Gi } }
+          volumeMounts:
+            - { name: context, mountPath: /context }
+            - { name: login, mountPath: /kaniko/.docker }
+      volumes:
+        - { name: context, configMap: { name: build-context } }
+        - { name: login, secret: { secretName: registry-login } }

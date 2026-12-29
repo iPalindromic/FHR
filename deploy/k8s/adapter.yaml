@@ -1,0 +1,55 @@
+# FHR signal adapter as a sidecar in the engine pod: clients reach the engine through it.
+# It is optional (levers 1 and 2 do not need it) and fails open: if it cannot do its work, it
+# forwards the request unchanged. Add this container and volume to the worker pod, and point
+# the Service at port 8080 instead of the engine's port.
+#
+# The tenant and application headers must be set by your own gateway, not by clients. The
+# adapter removes any signal a client sends unless the client presents a trusted token.
+#
+# A deployment of several replicas behind a router: do not run the adapter as a sidecar. Run it as
+# a Deployment of its own in front of the router (upstream_url is then the router). There it sees
+# every request, which it needs for two things an application does not have to help with:
+#   - working out which conversation a request continues when the request names no session, and
+#   - the header x-fhr-route, a key that is the same for requests that can reuse each other's work.
+#     Set the router to session affinity on that header (the vLLM router: --routing-logic session
+#     --session-key x-fhr-route). Do not use prefix-aware routing: every request of an application
+#     opens with the same instructions, and it sends each application to one replica.
+# More than one adapter replica needs no extra setting: replicas with the same configuration give
+# the same conversation the same session ID and the same route key, whichever replica a request
+# passes through, and a replica that restarts gives them again. Both are hashes made with a key
+# from the deployment's name and upstream address; set "hash_key" (from a Secret, the same in
+# every replica) if nobody who knows those two values should be able to check whether a text
+# they already have was sent. Two things are remembered per replica: which text-completion prompt
+# continues which, and where a session's requests were sent, which is what routes a separate
+# "ended" mark (it is one character long and says nothing about its conversation). A mark that
+# passes through a replica that has not seen its session reaches a server that does not know it.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: fhr3-adapter-config-REPLACE-WITH-DEPLOYMENT-NAME, namespace: REPLACE-WITH-NAMESPACE }
+data:
+  adapter.json: |
+    REPLACE-WITH-CONTENTS-OF-deploy/examples/adapter.json
+---
+# Container to add to the worker pod spec (see vllm-worker.yaml / sglang-worker.yaml):
+#
+#   - name: fhr3-adapter
+#     image: REPLACE-WITH-ECR-REPO/fhr3:REPLACE-WITH-TAG
+#     args: ["adapter", "--config", "/etc/fhr3/adapter.json"]
+#     ports: [{ containerPort: 8080, name: fhr-adapter }]   # by this name deploy/k8s/observability.yaml finds /fhr/metrics
+#     readinessProbe: { httpGet: { path: /fhr/healthz, port: 8080 } }
+#     resources: { requests: { cpu: 500m, memory: 256Mi }, limits: { memory: 1Gi } }
+#     securityContext: { runAsNonRoot: true, runAsUser: 10001, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true }
+#     volumeMounts:
+#       - { name: fhr3-adapter-config, mountPath: /etc/fhr3/adapter.json, subPath: adapter.json }
+#       - { name: fhr3-client-tls, mountPath: /etc/fhr3/tls, readOnly: true }   # client certificate for the analyzer
+#
+#   volumes:
+#     - { name: fhr3-adapter-config, configMap: { name: fhr3-adapter-config-REPLACE-WITH-DEPLOYMENT-NAME } }
+#
+# and the Service in front of the workers:
+apiVersion: v1
+kind: Service
+metadata: { name: REPLACE-WITH-DEPLOYMENT-NAME, namespace: REPLACE-WITH-NAMESPACE }
+spec:
+  selector: { app: REPLACE-WITH-DEPLOYMENT-NAME }
+  ports: [{ port: 80, targetPort: 8080, name: http }]

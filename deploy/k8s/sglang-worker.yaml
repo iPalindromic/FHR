@@ -1,0 +1,93 @@
+# An SGLang worker pod with the FHR collector as a sidecar. Replace every REPLACE-WITH-... value.
+# The SecretProviderClass and ConfigMap are as in vllm-worker.yaml (use deployment-sglang.json). The
+# ConfigMap carries the deployment's name, so that two engines in one namespace each read their own.
+#
+# SGLang connects its event publisher to an endpoint without a wildcard, as vLLM does, so the
+# collector binds on loopback. If this deployment runs a cache-aware router that subscribes to
+# the same events, the publisher must bind instead and events leave the pod: weigh that
+# before choosing.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: REPLACE-WITH-DEPLOYMENT-NAME, namespace: REPLACE-WITH-NAMESPACE }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: REPLACE-WITH-DEPLOYMENT-NAME } }
+  template:
+    metadata:
+      labels: { app: REPLACE-WITH-DEPLOYMENT-NAME, fhr3-client: "true" }
+    spec:
+      serviceAccountName: REPLACE-WITH-SERVICE-ACCOUNT-WITH-SECRET-READ
+      containers:
+        - name: sglang
+          image: REPLACE-WITH-SGLANG-IMAGE
+          # The SGLang image has no entrypoint that starts the server: with arguments alone the
+          # container exits at once ("exec: --: invalid option").
+          command: ["python3", "-m", "sglang.launch_server"]
+          # Without this the pod counts as ready while the model is still loading, and a Service sends
+          # it requests that the adapter can only answer with 502.
+          readinessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 5, failureThreshold: 3 }
+          args:
+            - --model-path=Qwen/Qwen2.5-7B-Instruct
+            # SGLang listens on 127.0.0.1:30000 unless told otherwise. A Service (and the adapter's
+            # upstream_url in deploy/examples/adapter.json) expects port 8000 on every interface.
+            - --host=0.0.0.0
+            - --port=8000
+            - --page-size=64
+            - --enable-hierarchical-cache
+            - --hicache-size=32                       # gigabytes
+            - --hicache-write-policy=write_through
+            - --radix-eviction-policy=lru
+            - --enable-cache-report                   # cached_tokens in usage; off by default
+            - --enable-metrics
+            # Lever 3: sessions the signal adapter marks are kept over everything else.
+            # - --enable-session-radix-cache
+            - >-
+              --kv-events-config={"publisher": "zmq", "endpoint": "tcp://127.0.0.1:5557",
+              "replay_endpoint": "tcp://127.0.0.1:5657"}
+          resources: { limits: { nvidia.com/gpu: 1 } }
+        - name: fhr3-collector
+          image: REPLACE-WITH-ECR-REPO/fhr3:REPLACE-WITH-TAG
+          args: ["collector"]
+          ports: [{ containerPort: 9464, name: fhr-metrics }]
+          env:
+            - { name: FHR3_DEPLOYMENT_FILE, value: /etc/fhr3/deployment.json }
+            - { name: FHR3_ANALYZER_URL, value: "https://fhr3-analyzer.REPLACE-WITH-NAMESPACE.svc:8443" }
+            - { name: FHR3_REPLICA, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: FHR3_EVENTS_PORT, value: "5557" }
+            - { name: FHR3_REPLAY_PORT, value: "5657" }
+            # /metrics in the Prometheus format: this collector's counters and those of FHR's cache
+            # policy in the engine beside it. The port's name is what deploy/k8s/observability.yaml
+            # finds it by.
+            - { name: FHR3_METRICS_PORT, value: "9464" }
+            # The engine's own token counters, read at each flush. The analyzer checks the report's
+            # "what is left to gain" against them (within 2%). SGLang's counter names are the ones
+            # configurator/verify.py uses; confirm them on the deployed version (the report says so
+            # when the check is off).
+            - { name: FHR3_ENGINE_METRICS_URL, value: "http://127.0.0.1:8000/metrics" }
+            # For the report's cause "routed elsewhere": the same number of bits on every collector of
+            # the deployment, and a filter_key in the keys secret. Off unless set.
+            # - { name: FHR3_SEEN_FILTER_BITS, value: "16777216" }
+            - { name: FHR3_HASH_FORM, value: "int64" }
+            # Idle time that separates two turns of a session. SGLang is expected to store the
+            # generated part of a request when the request ends, which would read as a second
+            # turn if generation takes longer than this. Confirm on a prototype and
+            # set it above the slowest generation; returns quicker than the gap are then merged.
+            - { name: FHR3_TURN_GAP_S, value: "30" }
+            - { name: FHR3_KEYS_PATH, value: /var/run/secrets/fhr3/keys.json }
+            - { name: FHR3_TLS_CA, value: /etc/fhr3/tls/ca.crt }
+            - { name: FHR3_TLS_CERT, value: /etc/fhr3/tls/tls.crt }
+            - { name: FHR3_TLS_KEY, value: /etc/fhr3/tls/tls.key }
+          resources: { requests: { cpu: 500m, memory: 1Gi }, limits: { memory: 2Gi } }
+          securityContext: { runAsNonRoot: true, runAsUser: 10001, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true }
+          volumeMounts:
+            - { name: fhr3-keys, mountPath: /var/run/secrets/fhr3, readOnly: true }
+            - { name: fhr3-deployment, mountPath: /etc/fhr3/deployment.json, subPath: deployment.json }
+            - { name: fhr3-client-tls, mountPath: /etc/fhr3/tls, readOnly: true }
+      volumes:
+        - name: fhr3-keys
+          csi: { driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: { secretProviderClass: fhr3-keys } }
+        # Without the Secrets Store CSI driver: keep keys.json in a Kubernetes Secret instead, drop the
+        # SecretProviderClass, and use
+        #   - { name: fhr3-keys, secret: { secretName: fhr3-keys } }
+        - { name: fhr3-deployment, configMap: { name: fhr3-deployment-REPLACE-WITH-DEPLOYMENT-NAME } }
+        - { name: fhr3-client-tls, secret: { secretName: fhr3-client-tls } }

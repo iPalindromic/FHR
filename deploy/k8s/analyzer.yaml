@@ -1,0 +1,65 @@
+# FHR analyzer: one per cluster. Replace every REPLACE-WITH-... value.
+# TLS: the Secret "fhr3-analyzer-tls" holds tls.crt, tls.key and ca.crt. Collectors, adapters
+# and report readers present client certificates signed by the same CA. A reader's certificate
+# common name decides which tenants' reports it may read ("readers" in the config). Only the
+# common names under "agents" may post records and fetch the profile, return-table and filter
+# documents: give collectors and adapters certificates with those names.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: fhr3-analyzer-config, namespace: REPLACE-WITH-NAMESPACE }
+data:
+  analyzer-config.json: |
+    REPLACE-WITH-CONTENTS-OF-deploy/examples/analyzer-config.json
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: fhr3-analyzer, namespace: REPLACE-WITH-NAMESPACE }
+spec:
+  replicas: 1                        # single writer; the snapshot volume carries state across restarts
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: fhr3-analyzer } }
+  template:
+    metadata: { labels: { app: fhr3-analyzer } }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001 }
+      containers:
+        - name: analyzer
+          image: REPLACE-WITH-ECR-REPO/fhr3:REPLACE-WITH-TAG
+          args: ["analyzer", "--config", "/etc/fhr3/analyzer-config.json"]
+          ports: [{ containerPort: 8443, name: https }]
+          readinessProbe: { tcpSocket: { port: 8443 } }
+          resources: { requests: { cpu: "1", memory: 2Gi }, limits: { memory: 4Gi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true }
+          volumeMounts:
+            - { name: config, mountPath: /etc/fhr3/analyzer-config.json, subPath: analyzer-config.json }
+            - { name: tls, mountPath: /etc/fhr3/tls, readOnly: true }
+            - { name: state, mountPath: /var/lib/fhr3 }
+      volumes:
+        - { name: config, configMap: { name: fhr3-analyzer-config } }
+        - { name: tls, secret: { secretName: fhr3-analyzer-tls } }
+        - { name: state, persistentVolumeClaim: { claimName: fhr3-analyzer-state } }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: fhr3-analyzer-state, namespace: REPLACE-WITH-NAMESPACE }
+# Name a storage class: on a cluster with no default class a claim without one stays pending,
+# and the analyzer with it.
+spec: { accessModes: [ReadWriteOnce], storageClassName: REPLACE-WITH-STORAGE-CLASS, resources: { requests: { storage: 5Gi } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: fhr3-analyzer, namespace: REPLACE-WITH-NAMESPACE }
+spec:
+  selector: { app: fhr3-analyzer }
+  ports: [{ port: 8443, targetPort: 8443, name: https }]
+---
+# Only pods labelled fhr3-client=true may reach the analyzer.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: fhr3-analyzer-ingress, namespace: REPLACE-WITH-NAMESPACE }
+spec:
+  podSelector: { matchLabels: { app: fhr3-analyzer } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ namespaceSelector: {}, podSelector: { matchLabels: { fhr3-client: "true" } } }]
+      ports: [{ port: 8443 }]

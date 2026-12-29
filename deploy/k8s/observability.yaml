@@ -1,0 +1,109 @@
+# FHR's metrics in the monitoring system the cluster already has.
+#
+# FHR publishes its counters in the Prometheus text format, like vLLM, SGLang, the NVIDIA GPU
+# exporter and Kubernetes' own exporters:
+#
+#   FHR's adapter      port named "fhr-adapter"   GET /fhr/metrics?format=prometheus
+#       per application: requests handled and how their conversation was known, requests given a
+#       routing key, conversations reported as ended, prompt tokens and those served from memory
+#       (as the server reported them), time to the first byte of the answer.
+#   FHR's collector    port named "fhr-metrics"   GET /metrics        (one beside every server)
+#       FHR's cache policy in that server: whether it is active, requests seen, chunks removed,
+#       writes refused, sessions known; and the collector's own health.
+#   the server itself  port named "engine"        GET /metrics        (vLLM or SGLang, unchanged)
+#
+# The three scrape jobs below find these by the name of the container port, in the namespace FHR
+# runs in and nowhere else: the collector may read the pods of that one namespace (a Role, not a
+# ClusterRole), so a port of the same name in somebody else's workload is never scraped. For FHR
+# in several namespaces, list them under "namespaces" in each job and give the collector's
+# account the same Role in each. They are the jobs scripts/make_group_live.py --observe gives a
+# stock Prometheus.
+#
+# Where the metrics go is the cluster's choice. Three ways, all with the same scrape jobs:
+#
+# 1. SageMaker HyperPod with the observability add-on (this file as written). The add-on runs an
+#    OpenTelemetry collector on every node. Together they accept metrics over OTLP on
+#    hyperpod-otel-collector.hyperpod-observability:4317, add the cluster's name and ID as labels
+#    (cluster_name, cluster_id) and write them to the add-on's Amazon Managed Service for
+#    Prometheus workspace, where the GPU, node and Kubernetes metrics already are. The collector
+#    below scrapes FHR and hands the metrics to them, so FHR appears in the same workspace and
+#    the same Amazon Managed Grafana. Nothing in the add-on is changed.
+# 2. A Prometheus you run yourself (kube-prometheus-stack, or Prometheus in agent mode writing
+#    to Amazon Managed Service for Prometheus): copy the three jobs into its scrape_configs.
+# 3. Amazon EKS without HyperPod's add-on: keep the collector below and replace the exporter
+#    with "prometheusremotewrite" and the "sigv4auth" extension for your own workspace, or
+#    with "awsemf" for CloudWatch.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: fhr3-metrics, namespace: REPLACE-WITH-NAMESPACE }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: fhr3-metrics, namespace: REPLACE-WITH-NAMESPACE }
+rules: [{ apiGroups: [""], resources: [pods], verbs: [get, list, watch] }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: fhr3-metrics, namespace: REPLACE-WITH-NAMESPACE }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: fhr3-metrics }
+subjects: [{ kind: ServiceAccount, name: fhr3-metrics, namespace: REPLACE-WITH-NAMESPACE }]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: fhr3-metrics, namespace: REPLACE-WITH-NAMESPACE }
+data:
+  collector.yaml: |
+    receivers:
+      prometheus:
+        config:
+          global: { scrape_interval: 30s }          # the interval of HyperPod's own metrics
+          scrape_configs:
+            - job_name: fhr-adapter
+              metrics_path: /fhr/metrics
+              params: { format: [prometheus] }
+              kubernetes_sd_configs: [{ role: pod, namespaces: { names: [REPLACE-WITH-NAMESPACE] } }]
+              relabel_configs:
+                - { source_labels: [__meta_kubernetes_pod_container_port_name], regex: fhr-adapter, action: keep }
+                - { source_labels: [__meta_kubernetes_namespace], target_label: namespace }
+                - { source_labels: [__meta_kubernetes_pod_name], target_label: pod }
+            - job_name: fhr-collector
+              kubernetes_sd_configs: [{ role: pod, namespaces: { names: [REPLACE-WITH-NAMESPACE] } }]
+              relabel_configs:
+                - { source_labels: [__meta_kubernetes_pod_container_port_name], regex: fhr-metrics, action: keep }
+                - { source_labels: [__meta_kubernetes_namespace], target_label: namespace }
+                - { source_labels: [__meta_kubernetes_pod_name], target_label: pod }
+            # The servers' own metrics, if nothing else collects them. Remove this job if the
+            # HyperPod inference operator or another scraper already does.
+            - job_name: engine
+              kubernetes_sd_configs: [{ role: pod, namespaces: { names: [REPLACE-WITH-NAMESPACE] } }]
+              relabel_configs:
+                - { source_labels: [__meta_kubernetes_pod_container_port_name], regex: engine, action: keep }
+                - { source_labels: [__meta_kubernetes_namespace], target_label: namespace }
+                - { source_labels: [__meta_kubernetes_pod_name], target_label: pod }
+    processors:
+      batch: {}
+    exporters:
+      otlp:
+        endpoint: hyperpod-otel-collector.hyperpod-observability.svc:4317
+        tls: { insecure: true }                     # inside the cluster, as HyperPod's own agents send
+    service:
+      pipelines:
+        metrics: { receivers: [prometheus], processors: [batch], exporters: [otlp] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: fhr3-metrics, namespace: REPLACE-WITH-NAMESPACE }
+spec:
+  replicas: 1                                       # one scraper: two would send every series twice
+  selector: { matchLabels: { app: fhr3-metrics } }
+  template:
+    metadata: { labels: { app: fhr3-metrics } }
+    spec:
+      serviceAccountName: fhr3-metrics
+      containers:
+        - name: collector
+          image: public.ecr.aws/aws-observability/aws-otel-collector:latest     # pin a version for production
+          args: ["--config=/etc/otel/collector.yaml"]
+          resources: { requests: { cpu: 200m, memory: 256Mi }, limits: { memory: 1Gi } }
+          volumeMounts: [{ name: cfg, mountPath: /etc/otel }]
+      volumes: [{ name: cfg, configMap: { name: fhr3-metrics } }]

@@ -1,0 +1,13 @@
+# vLLM worker image with the FHR return-aware cache policy installed (lever 3 on vLLM).
+# Levers 1 and 2 need no change to the vLLM image.
+#
+# Pin the vLLM tag. The policy uses vLLM's documented out-of-tree CachePolicy path, and the
+# signal carrier (kv_transfer_params) is marked experimental upstream: run
+# `pytest tests/test_policy.py` inside the image before every upgrade.
+ARG VLLM_IMAGE=vllm/vllm-openai:REPLACE-WITH-PINNED-VLLM-TAG
+FROM ${VLLM_IMAGE}
+
+COPY pyproject.toml README.md /opt/fhr3/
+COPY src /opt/fhr3/src
+# --no-deps: msgspec, pyzmq and cbor2 already ship with vLLM.
+RUN pip install --no-cache-dir --no-deps /opt/fhr3
