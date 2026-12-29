@@ -1,9 +1,12 @@
 <h1 align="center">FHR · Fleet-Hinted Reuse</h1>
 
+<h3 align="center">Stop paying GPUs to read the same prompt twice.</h3>
+
 <p align="center">
-  <b>A control plane for the KV (prefix) cache of vLLM and SGLang fleets.</b><br/>
-  Measure how much of your prompt traffic repeats, give the model servers the room and the routing to reuse it,<br/>
-  and tell them which conversations are coming back.
+  A control plane for the KV (prefix) cache of <b>vLLM</b> and <b>SGLang</b> fleets,<br/>
+  on their own or as workers of <b>NVIDIA Dynamo</b>.<br/>
+  It measures how much of your prompt traffic repeats, gives the model servers the room and the routing to reuse it,<br/>
+  and tells them which conversations are coming back.
 </p>
 
 <p align="center">
@@ -11,7 +14,8 @@
   <img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-green">
   <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-orange">
   <img alt="Engines: vLLM, SGLang" src="https://img.shields.io/badge/engines-vLLM%20%C2%B7%20SGLang-8A2BE2">
-  <img alt="Routers: vLLM router, NVIDIA Dynamo" src="https://img.shields.io/badge/routers-vLLM%20router%20%C2%B7%20NVIDIA%20Dynamo-76B900">
+  <img alt="Serving layer: NVIDIA Dynamo" src="https://img.shields.io/badge/serving%20layer-NVIDIA%20Dynamo-76B900">
+  <img alt="Routers: Dynamo KV router, vLLM router" src="https://img.shields.io/badge/routers-Dynamo%20KV%20router%20%C2%B7%20vLLM%20router-lightgrey">
 </p>
 
 ---
@@ -29,7 +33,8 @@ Whether that reuse actually happens depends on things a team rarely sees:
 - **Routing.** A request reuses nothing if it lands on a pod that never saw its beginning.
 - **Retention.** A cache that does not know which sessions are finished keeps the wrong blocks.
 
-vLLM, SGLang and the routers in front of them already have settings for all three. FHR does not replace them.
+vLLM, SGLang and what runs in front of them (NVIDIA Dynamo with its KV-aware router, the vLLM router) already have
+settings for all three. FHR does not replace them.
 It **measures** a deployment's own traffic, **replays** it to find the settings that fit, **manages** the storage those
 settings need, and **passes hints** about sessions to the engines.
 
@@ -38,9 +43,9 @@ settings need, and **passes hints** about sessions to the engines.
 ```mermaid
 flowchart LR
     apps["Applications<br/>(unchanged)"] --> adapter["FHR adapter<br/>optional reverse proxy"]
-    adapter --> router["Router<br/>vLLM router · NVIDIA Dynamo · gateway"]
+    adapter --> router["Serving layer or router<br/>NVIDIA Dynamo · vLLM router · gateway"]
 
-    subgraph pod["Model pod"]
+    subgraph pod["Model pod (a Dynamo worker or a plain engine pod)"]
         direction TB
         engine["vLLM or SGLang<br/>optional: FHR cache policy<br/>and storage tier (vLLM)"]
         collector["FHR collector<br/>sidecar"]
@@ -79,6 +84,21 @@ FHR works three levers, in the order the measurements say they matter:
 | **Storage tier for vLLM** | [`fhr3.policy.vllm_second_write_tier`](src/fhr3/policy/vllm_second_write_tier.py) | Inside vLLM (out-of-tree secondary tier) | Wraps one of vLLM's own tiers: decides what to write, looks up from an index, and lets the GPU compute when fetching would be slower. |
 | **Store manager** | [`fhr3.storemgr`](src/fhr3/storemgr) | A job or sidecar beside the KV store | Keeps a directory or bucket of KV files inside its size budget, time-to-live, tenant and configuration rules. |
 | **Prefix ID tool** | [`fhr3.tools.prefix_tool`](src/fhr3/tools/prefix_tool.py) | An application team's machine | Lets a team find which of its own prompts a prefix ID in a report refers to. The text never leaves the machine. |
+
+## FHR with NVIDIA Dynamo
+
+NVIDIA Dynamo is a serving layer: a frontend with its own KV-aware router in front of workers that run vLLM or
+SGLang. FHR works with it at every level, and changes neither Dynamo nor the applications.
+
+| What you run | What FHR adds |
+|---|---|
+| **Dynamo's KV-aware router** | `fhr3 router-advice --router dynamo` replays the router's rule over your own traffic at different weights (`--router-prefill-load-scale`, `--router-kv-overlap-score-credit` and its decay) and names the setting that computes the fewest prompt tokens without sending one worker more than its share. The simulator's model of the rule is written from Dynamo's source ([`fhr3.sim.routers`](src/fhr3/sim/routers.py)), and the configurator prints the frontend arguments to set. |
+| **Dynamo's session affinity** | The adapter in front of the Dynamo frontend (`"engine": "dynamo"`, [`deploy/examples/adapter-dynamo.json`](deploy/examples/adapter-dynamo.json)) names a session for every request in Dynamo's own header. By default the name is FHR's route key, shared by all requests whose prompts begin with the same long text: the turns of one conversation, the questions put to one document, the edits to one file. Dynamo then keeps them on the workers that hold that text's KV blocks. The request body is left as it came. |
+| **A busy worker** | When too much prompt work is already waiting under one name, the adapter sends the next request without the name, so that Dynamo's router places it by KV blocks and load ([`fhr3.adapter.backlog`](src/fhr3/adapter/backlog.py)). |
+| **Disaggregated prefill and decode** | With Dynamo's session affinity on, a named session stays on the prefill worker and on the decode worker that served it. The adapter supplies the name. |
+| **Workers you cannot change** | Where an operator generates the worker pods and no sidecar can be added, the adapter records the traffic itself, as keyed hashes without text (`capture_path`, [`fhr3.adapter.capture`](src/fhr3/adapter/capture.py)). `fhr3 router-advice` and `fhr3 room` replay that record. |
+| **Room behind GPU memory in the workers** | Dynamo's workers are vLLM or SGLang engines, so `fhr3 room` sizes host memory and a disk tier for them, and on vLLM workers FHR's cache policy and storage tier apply, where the platform lets you set a worker's arguments and image. The deployment description carries the weights Dynamo's router gives to KV blocks in a worker's host memory and on its disk. |
+| **Several nodes, one Dynamo frontend each** | The adapter picks the node for a conversation (`upstreams`); that node's own Dynamo frontend picks the worker ([`fhr3.adapter.nodes`](src/fhr3/adapter/nodes.py)). |
 
 ## Privacy by design
 
@@ -145,8 +165,8 @@ fhr3 store-manager --config /tmp/store.json --dry-run --once
    path first with `fhr3 tier-speed` and run the store manager beside it.
 4. **Verify.** `fhr3 verify` compares a canary's live cached share with the replay's prediction; `fhr3 compare` puts
    two replicas side by side over the same window.
-5. **Hint (optional).** Put the adapter in front of the router so the engines learn which sessions are live,
-   finished or one-off. Applications do not change.
+5. **Hint (optional).** Put the adapter in front of the router or the Dynamo frontend so the engines and the
+   router learn which sessions are live, finished or one-off. Applications do not change.
 
 ## Command reference
 
@@ -158,7 +178,7 @@ fhr3 store-manager --config /tmp/store.json --dry-run --once
 | | `fhr3 store-manager` | Keep a KV store inside its size, age and tenant rules. |
 | Offline | `fhr3 replay` | Ceiling, replay matrix, recommendation and settings for a captured trace. |
 | | `fhr3 room` | Room for KV blocks the traffic needs (host memory, disk tier) and the settings for it. |
-| | `fhr3 router-advice` | The router setting that computes the fewest prompt tokens on recorded traffic. |
+| | `fhr3 router-advice` | The router setting that computes the fewest prompt tokens on recorded traffic: NVIDIA Dynamo's weights, the vLLM router's minimum match. |
 | | `fhr3 tier-speed` | Time a storage path before recommending it. |
 | | `fhr3 ceiling` | The offline optimum for a trace at a cache size. |
 | | `fhr3 verify` · `fhr3 compare` | Check a canary against the prediction; compare two replicas live. |
@@ -188,11 +208,12 @@ monitoring stack that scrapes Prometheus endpoints can chart them.
 | | |
 |---|---|
 | **Engines** | vLLM (KV cache events, CPU offload tier, `fs` and `obj` storage tiers, custom cache policies) and SGLang (KV cache events, session calls). The live-test scripts default to the vLLM v0.34.0 and SGLang v0.5.23 images. |
-| **Routers** | The open-source vLLM router (prefix-aware rule), NVIDIA Dynamo (KV-aware routing, session affinity), or any gateway that can route on a header. |
+| **Serving layer** | NVIDIA Dynamo with vLLM or SGLang workers: its KV-aware router and its weights, session affinity, disaggregated prefill and decode. The simulator's model of the router follows the source of Dynamo 1.4.2, with the weights for host memory and disk of Dynamo 1.7.1. |
+| **Routers** | Dynamo's own router, the open-source vLLM router (prefix-aware rule), or any gateway that can route on a header. |
 | **Platforms** | Kubernetes. Two example manifests name AWS services (the keys come through the Secrets Store CSI driver from AWS Secrets Manager; metrics go to the Amazon SageMaker HyperPod observability add-on). Each says what to use instead elsewhere. |
 
-What FHR is **not**: it is not a model server and not a router, and it does not change your applications. It sits
-beside the ones you run.
+What FHR is **not**: it is not a model server, not a serving layer and not a router, and it does not change your
+applications. It sits beside the ones you run.
 
 ## Repository layout
 
