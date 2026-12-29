@@ -1,0 +1,12 @@
+FHR (Fleet-Hinted Reuse)
+Copyright the FHR authors.
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software developed by the vLLM project
+(https://github.com/vllm-project/vllm), licensed under the Apache License,
+Version 2.0. The files under src/fhr3/_vendor/vllm are copies of, or stand-ins
+for, files of vLLM at the commit named in src/fhr3/_vendor/VLLM_COMMIT. They are
+used only when vLLM itself is not installed (tests and the offline replay
+simulator). Each file carries its SPDX licence identifier; files that are copies
+carry vLLM's copyright line.
